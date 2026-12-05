@@ -67,6 +67,13 @@
 - 导入在一个事务内写明细并重建涉及点的快照；
   成批更正/撤回在**单个 `BEGIN IMMEDIATE` 事务**内完成校验、更新、审计与快照重算，
   任一步失败整体回滚——**标签和统计都照旧**，`data_version` 不推进。
+- **编号数超过 SQLite 单语句参数上限（默认构建 32766，老构建 999）时不再 500**：
+  导入/更正/撤回的 `IN (...)` 校验按运行时探测到的上限自动分块、跨块汇总，
+  超限的合法请求仍**整批办成**；冲突/缺失时把**全部**问题照片号一次列全。
+  预检放在写事务之外（只读不持写锁），大批初查期间其它路段的小批仍可先提交；
+  拿到写锁后再重查一次，若其间有别的批次先录入同号照片，大批**整批 409 退回**
+  （重号跨块列全），不留任何半成品。可用环境变量 `CRACK_SQL_VAR_LIMIT`
+  覆盖探测到的上限（便于在高上限构建上验证分块路径）。
 - 改标只重算批次涉及的 `(路段, 点位)` 的 `current_merged`（`rev+1`），
   未涉及点位的快照与 `rev` 不变（E2E 有专门断言）。
 - 每次统计请求在一个只读事务中读取快照与版本号，保证一次查询看到同一份已提交数据。
@@ -102,6 +109,18 @@ docker compose run --rm demo-seed
 # 方式 D：浏览器打开交互式文档
 #   http://localhost:8000/docs
 # 或用 VS Code / JetBrains 打开 examples/requests.http 逐段发送
+
+# 大批受理与并发重号退回试跑（默认 1500 个编号，超过经典 999 上限）
+python3 examples/bulk_concurrency_demo.py --base-url http://localhost:8000
+# 想看超过 python:3.12-slim 默认 32766 上限的场景：
+python3 examples/bulk_concurrency_demo.py --base-url http://localhost:8000 --bulk-size 33000
+```
+
+容器内没有 Docker 引擎时，可直接对 Compose 起的 `api` 跑同一脚本：
+
+```bash
+docker compose exec api python examples/bulk_concurrency_demo.py \
+    --base-url http://127.0.0.1:8000
 ```
 
 停止与清理：
@@ -209,6 +228,19 @@ curl --get 'http://localhost:8000/api/review/statistics' \
 照片编号已存在 → `409`；路段无数据 → `404`；请求体形状错误 → FastAPI `422`。
 所有写失败都不改变已提交数据。
 
+### 4.5 大批量与并发语义
+
+- 三个写接口的编号列表没有数量上限：内部按 SQLite 运行时参数上限自动分块查询，
+  再大的合法批次也是**单事务整批提交**，回包字段与小批完全一致。
+- 冲突（导入 409 `existing_photo_codes`）与缺失（更正/撤回 400
+  `missing_photo_codes`）都会**跨分块汇总，一次列全全部问题照片号**。
+- 预检在写事务之外执行（WAL 下读不阻塞写）：大批初查期间，其它路段的小批
+  仍可拿到写锁先提交；事务内再重查一次，若同号已被抢先录入，大批整批退回，
+  最终**只留成功的那一批**，照片/改标流水/统计各按整批结果落地，版本只 +1。
+- 环境变量 `CRACK_SQL_VAR_LIMIT` 可覆盖探测到的单语句参数上限（仅用于测试/
+  受限构建调优，生产无需设置）。试跑请求与断言见
+  `examples/bulk_concurrency_demo.py`。
+
 ---
 
 ## 5. 样例数据给出的复盘结论（可直接复现）
@@ -249,18 +281,20 @@ P010（A6）更正为无裂缝、P008（A5）临时更正为有裂缝后又撤�
 ├── app/
 │   ├── main.py        # FastAPI 路由、异常处理、CORS、lifespan 建表
 │   ├── config.py      # DB_PATH 等配置（环境变量）
-│   ├── db.py          # SQLite 连接、 schema、依赖
+│   ├── db.py          # SQLite 连接、 schema、参数上限探测与分块工具、依赖
 │   ├── labels.py      # 三值枚举、中英文归一化、按点归并规则
 │   ├── analytics.py   # 纳入集合、2×2 误判矩阵、两种顺序分解（纯函数）
-│   ├── services.py    # 导入/更正/撤回事务、点快照增量维护、只读查询
+│   ├── services.py    # 导入/更正/撤回事务（分块预检+锁内重查）、点快照增量维护、只读查询
 │   └── schemas.py      # Pydantic 请求模型
 ├── examples/
 │   ├── sample_photos.json  # 可导入样例批次（21 照片/12 点/2 路段）
 │   ├── demo.py             # 零依赖试跑+41 条断言（主机或 demo-seed 容器）
+│   ├── bulk_concurrency_demo.py  # 大批受理/越限冲突缺失/并发重号退回试跑（34 条断言）
 │   ├── curl_demo.sh        # 可试跑 curl 序列（含失败示范）
 │   └── requests.http      # REST Client 逐请求文件
 ├── tests/
 │   ├── unit_check.py      # 归并/归一化/分解口径单元测试（11 项）
+│   ├── large_batch_check.py # 大批分块/全量问题号/并发抢号服务层测试（10 项）
 │   └── e2e_check.py        # 拉起真实 uvicorn+SQLite 的端到端校验（31 项）
 ├── Dockerfile
 ├── docker-compose.yml
@@ -295,6 +329,19 @@ P010（A6）更正为无裂缝、P008（A5）临时更正为有裂缝后又撤�
    并用系统 Python（无第三方包路径）运行 `examples/demo.py` —— **41/41 通过**。
 5. 用锁定的 `requirements.txt` 独立 `pip install --target` 解析成功并可导入；
    `docker-compose.yml` 经 PyYAML 解析，服务/端口/卷/健康检查结构正确。
+6. **本次超限/并发修复的专项自测**（同一套隔离依赖，临时 SQLite）：
+   - 修复前复现：编号数超过本机 SQLite 实际上限（250000）时，导入/更正/撤回
+     三个接口均返回 `500`；修复后同一份 30 万编号请求三接口全部 `200`，
+     且只记 1 个批次、20 个共享点各重算一次、`data_version` 逐次只 +1。
+   - `CRACK_SQL_VAR_LIMIT=800 python3 tests/large_batch_check.py` —— **10/10 通过**：
+     3000 编号（强制走多分块）的导入/更正/撤回整批成功；越限缺失/冲突跨块
+     列全 1500~3000 个问题号且失败批次零痕迹；确定性并发下小批持锁抢录同号，
+     大批 409 整批退回、只剩成功小批；两个路段的大小更正批串行提交互不拖死。
+   - 常驻 uvicorn 上跑 `examples/bulk_concurrency_demo.py` —— **34/34 通过**
+     （含真实线程并发的 HTTP 请求）；再以默认上限探测（32766）跑 33000 张
+     （超过 `python:3.12-slim` 的默认参数上限）—— HTTP 段 **27/27 通过**。
+   - 回归：上述改动后 `unit_check`（11）、`e2e_check`（demo 41 + 校验 31）、
+     `curl_demo.sh` 全部仍通过，请求/回包字段未变。
 
 ### 未完成 / 环境限制（如实说明）
 
@@ -302,9 +349,12 @@ P010（A6）更正为无裂缝、P008（A5）临时更正为有裂缝后又撤�
   因此 `Dockerfile` 镜像构建与 `docker compose up` 未在本机实际执行**；
   Compose 文件已做 YAML 与结构校验，依赖版本已按同一套锁定版本在 Python 3.11
   实际安装并跑通（镜像基于 `python:3.12-slim`，所用依赖均有 cp312 wheel）。
-  在有 Docker 的环境按第 2 节即可启动；若构建环境无外网，需先准备 PyPI 镜像/离线 wheel。
+  修复逻辑用该镜像的默认参数上限（32766）与更老的 999/900 上限分别验证过；
+  在有 Docker 的环境按第 2 节即可启动，并可用
+  `docker compose exec api python examples/bulk_concurrency_demo.py --base-url http://127.0.0.1:8000`
+  复现大批受理与并发重号退回。若构建环境无外网，需先准备 PyPI 镜像/离线 wheel。
 - 接口为无鉴权的本地复盘工具，未做认证/多用户/权限；`/api/admin/reset` 仅供演示。
 - 导入只提供 JSON 批量接口（样例即 JSON）；未实现 CSV/Excel 直接上传。
-- 未做高并发压测；SQLite + 单 uvicorn 进程面向单人/小团队复盘场景，
+- 未做多进程/多机高并发压测；SQLite + 单 uvicorn 进程面向单人/小团队复盘场景，
   写事务用 `BEGIN IMMEDIATE` + `busy_timeout` 保证批次原子性。
 - 未创建 git commit（按约定仅在用户要求时提交）；所有交付文件目前在工作区未提交状态。

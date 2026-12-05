@@ -9,10 +9,12 @@
 
 from __future__ import annotations
 
+import os
 import sqlite3
 from pathlib import Path
+from typing import Iterator, Sequence
 
-from .config import DB_PATH
+from .config import resolve_db_path
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS app_meta (
@@ -82,8 +84,70 @@ CREATE INDEX IF NOT EXISTS idx_point_summary_segment ON point_summary(segment);
 """
 
 
+# SQLite 单条语句的参数（host parameter）数量上限的安全余量。
+# 取余量而不是贴线，给同语句里可能出现的其它占位符留出空间。
+_VAR_LIMIT_MARGIN = 32
+# 无法从运行时探测上限时的保守默认：兼容最老的 999 上限构建。
+_FALLBACK_VAR_LIMIT = 999
+
+
+def sqlite_variable_limit(conn: sqlite3.Connection | None = None) -> int:
+    """探测当前 SQLite 构建允许的单语句参数上限。
+
+    优先读环境变量 ``CRACK_SQL_VAR_LIMIT``（便于在高上限构建上验证分块逻辑）；
+    其次用 Python 3.11+ 的 ``Connection.limit`` 运行时探测；
+    再按 SQLite 版本推断（3.32.0 起默认 32766，更早为 999）；都不可得时用 999。
+    """
+    env = os.environ.get("CRACK_SQL_VAR_LIMIT")
+    if env:
+        try:
+            value = int(env)
+            if value > 0:
+                return value
+        except ValueError:
+            pass
+    own = conn is None
+    conn = conn or sqlite3.connect(":memory:")
+    try:
+        limit_api = getattr(conn, "limit", None)
+        if callable(limit_api):
+            attr = getattr(sqlite3, "SQLITE_LIMIT_VARIABLE_NUMBER", None)
+            if attr is not None:
+                value = int(limit_api(attr))
+                if value > 0:
+                    return value
+        version = tuple(int(x) for x in sqlite3.sqlite_version.split(".")[:3])
+        return 32766 if version >= (3, 32, 0) else _FALLBACK_VAR_LIMIT
+    finally:
+        if own:
+            conn.close()
+
+
+def chunked(items: Sequence, size: int) -> Iterator[Sequence]:
+    """把序列切成每段不超过 size 的小块（size 自动收敛到 >=1）。"""
+    step = max(1, int(size))
+    for start in range(0, len(items), step):
+        yield items[start:start + step]
+
+
+def safe_chunk_size(conn: sqlite3.Connection) -> int:
+    """单条语句可安全使用的占位符数量（上限减去安全余量，最小为 1）。
+
+    结果缓存在连接对象上：同一连接的大批分块只探测一次；
+    测试通过环境变量调小上限时使用新连接即可立即生效。
+    """
+    cached = getattr(conn, "_crack_safe_chunk_size", None)
+    if cached is None:
+        cached = max(1, sqlite_variable_limit(conn) - _VAR_LIMIT_MARGIN)
+        try:
+            setattr(conn, "_crack_safe_chunk_size", cached)
+        except AttributeError:  # pragma: no cover - 极端代理连接不允许设属性
+            pass
+    return cached
+
+
 def db_path() -> Path:
-    p = Path(DB_PATH)
+    p = Path(resolve_db_path())
     p.parent.mkdir(parents=True, exist_ok=True)
     return p
 

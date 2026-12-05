@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import sqlite3
 import uuid
 from typing import Any, Sequence
 
 from .analytics import build_point_details, build_statistics, summarize_segments
+from .db import chunked, safe_chunk_size
 from .labels import LABEL_ZH, LabelValueError, merge_point, normalize_label, zh
 
 
@@ -128,6 +130,40 @@ def _recompute_current_only(conn, segment: str, point_id: str) -> dict[str, Any]
 
 
 # ---------------------------------------------------------------------------
+# 分块查询：编号数可能超过 SQLite 单语句参数上限，所有 IN (...) 都按块切
+# ---------------------------------------------------------------------------
+
+def _existing_photo_codes(conn, codes: Sequence[str]) -> list[str]:
+    """分块查询已存在的照片编号，跨块汇总去重；任何单语句都不超参数上限。"""
+    found: set[str] = set()
+    size = safe_chunk_size(conn)
+    for block in chunked(list(codes), size):
+        placeholders = ",".join("?" * len(block))
+        rows = conn.execute(
+            f"SELECT photo_code FROM photos WHERE photo_code IN ({placeholders})",
+            list(block),
+        ).fetchall()
+        found.update(r["photo_code"] for r in rows)
+    return sorted(found)
+
+
+def _load_photos_by_codes(conn, codes: Sequence[str]) -> dict[str, Any]:
+    """分块按编号加载照片行，返回 {photo_code: row}；同样规避参数上限。"""
+    found: dict[str, Any] = {}
+    size = safe_chunk_size(conn)
+    for block in chunked(list(codes), size):
+        placeholders = ",".join("?" * len(block))
+        rows = conn.execute(
+            f"""SELECT photo_code, segment, point_id, current_label, initial_label
+                  FROM photos WHERE photo_code IN ({placeholders})""",
+            list(block),
+        ).fetchall()
+        for r in rows:
+            found[r["photo_code"]] = r
+    return found
+
+
+# ---------------------------------------------------------------------------
 # 导入
 # ---------------------------------------------------------------------------
 
@@ -179,21 +215,25 @@ def import_photos(conn, payload: dict[str, Any]) -> dict[str, Any]:
         raise ServiceError(400, "没有可导入的照片")
 
     codes = [p[0] for p in prepared]
-    placeholders = ",".join("?" * len(codes))
+
+    # 事务外先做一次分块冲突预检（只读，不持写锁）：
+    # 大批初查期间，其它路段的小批次仍可拿到写锁先提交。
+    pre_existing = _existing_photo_codes(conn, codes)
+    if pre_existing:
+        raise ServiceError(
+            409, "部分照片编号已存在：整批导入被拒绝，数据库保持照旧",
+            details={"existing_photo_codes": pre_existing},
+        )
 
     conn.execute("BEGIN IMMEDIATE")
     try:
-        existing = [
-            r["photo_code"]
-            for r in conn.execute(
-                f"SELECT photo_code FROM photos WHERE photo_code IN ({placeholders})",
-                codes,
-            ).fetchall()
-        ]
+        # 拿到写锁后再查一次：预检与加锁之间可能有别的批次先录入了同号照片。
+        # 此时整批退回，并把全部重号一次列全（跨分块汇总）。
+        existing = _existing_photo_codes(conn, codes)
         if existing:
             raise ServiceError(
                 409, "部分照片编号已存在：整批导入被拒绝，数据库保持照旧",
-                details={"existing_photo_codes": sorted(existing)},
+                details={"existing_photo_codes": existing},
             )
 
         cur = conn.execute(
@@ -224,6 +264,16 @@ def import_photos(conn, payload: dict[str, Any]) -> dict[str, Any]:
     except ServiceError:
         conn.execute("ROLLBACK")
         raise
+    except sqlite3.IntegrityError as e:
+        # 兜底：主键冲突等约束问题同样整批退回（正常路径已被上面的重查拦住）。
+        conn.execute("ROLLBACK")
+        existing = _existing_photo_codes(conn, codes)
+        if existing:
+            raise ServiceError(
+                409, "部分照片编号已存在：整批导入被拒绝，数据库保持照旧",
+                details={"existing_photo_codes": existing},
+            ) from e
+        raise ServiceError(500, f"导入失败，事务已回滚：{e}") from e
     except Exception as e:  # noqa: BLE001 - 任何失败都回滚并对外报告
         conn.execute("ROLLBACK")
         raise ServiceError(500, f"导入失败，事务已回滚：{e}") from e
@@ -280,23 +330,32 @@ def _apply_label_batch(conn, *, action: str, entries: Sequence[tuple[str, str | 
                        note: str | None) -> dict[str, Any]:
     """entries: [(photo_code, new_label or None)]；withdraw 时 new_label=None。"""
     codes = [c for c, _ in entries]
-    placeholders = ",".join("?" * len(codes))
     edit_batch_id = ("EB-" if action == "correct" else "WB-") + uuid.uuid4().hex[:16]
+    action_zh = "更正" if action == "correct" else "撤回"
+
+    def _missing_from(found: dict[str, Any]) -> list[str]:
+        # 保持请求里的编号顺序列出全部缺失号，跨分块汇总
+        return [c for c in codes if c not in found]
+
+    # 事务外分块预检（只读、不持写锁）：大批初查期间小批次仍可先提交。
+    pre_found = _load_photos_by_codes(conn, codes)
+    pre_missing = _missing_from(pre_found)
+    if pre_missing:
+        raise ServiceError(
+            400,
+            f"部分照片编号不存在，整批{action_zh}未生效：标签与统计保持照旧",
+            details={"missing_photo_codes": pre_missing},
+        )
 
     conn.execute("BEGIN IMMEDIATE")
     try:
-        rows = conn.execute(
-            f"""SELECT photo_code, segment, point_id, current_label, initial_label
-                  FROM photos WHERE photo_code IN ({placeholders})""",
-            codes,
-        ).fetchall()
-        found = {r["photo_code"]: r for r in rows}
-        missing = [c for c in codes if c not in found]
+        # 加锁后重查：预检与加锁之间数据若有变化，仍以事务内一致快照为准。
+        found = _load_photos_by_codes(conn, codes)
+        missing = _missing_from(found)
         if missing:
             raise ServiceError(
                 400,
-                f"部分照片编号不存在，整批{('更正' if action == 'correct' else '撤回')}未生效："
-                "标签与统计保持照旧",
+                f"部分照片编号不存在，整批{action_zh}未生效：标签与统计保持照旧",
                 details={"missing_photo_codes": missing},
             )
 
